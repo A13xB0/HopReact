@@ -23,6 +23,9 @@ func (r Result) Verdict(loc *time.Location) Verdict {
 	switch {
 	case r.LatestMV == 0:
 		return Verdict{"No readings", "muted", "There are no battery readings in this range."}
+	case r.NotLithium:
+		return Verdict{"Not a single lithium cell", "muted",
+			"It reads higher than one lithium cell can (above 4.35 V), so it's probably on USB power or reports a different kind of battery. The sunshine analysis doesn't apply to it."}
 	case r.Mains:
 		return Verdict{"Mains or a big battery", "good", fmt.Sprintf(
 			"It has stayed at about %s with no dip at night, so it looks like mains power or a battery too big for a day to show. Daylight makes no difference to it.",
@@ -44,6 +47,9 @@ func (r Result) Verdict(loc *time.Location) Verdict {
 		v = Verdict{"Gaining", "good", fmt.Sprintf("Up %d mV over %s.", r.NetMV, span)}
 	default:
 		v = Verdict{"Holding steady", "good", fmt.Sprintf("Within %d mV of where it was %s ago.", steadyMV, span)}
+	}
+	if r.KeptFull {
+		v.Text += fmt.Sprintf(" The panel topped it up to full on %d of these days, so it's keeping well ahead.", r.FullDays)
 	}
 	if r.Fit != nil && r.CompleteDays > 0 {
 		v.Text += fmt.Sprintf(" %d of %d days had enough sun to break even.", r.BrokeEven, r.CompleteDays)
@@ -93,7 +99,7 @@ type Fact struct {
 // it once there is.
 func (r Result) Facts(now time.Time, loc *time.Location, lat, lon float64) []Fact {
 	var out []Fact
-	if r.Mains {
+	if r.Unmodelled() {
 		return out
 	}
 	if r.Fit == nil && r.HasWeather && r.NoFitReason != "" {
@@ -105,6 +111,8 @@ func (r Result) Facts(now time.Time, loc *time.Location, lat, lon float64) []Fac
 			note = "needs a mix of bright and dull days"
 		case ReasonNoFollow:
 			note = "charge doesn't follow the sun"
+		case ReasonKeptFull:
+			note = "kept full most days"
 		}
 		out = append(out, Fact{Label: "Break-even", Value: "Not yet", Note: note})
 	}
@@ -203,6 +211,8 @@ func (r Result) NoForecastReason() string {
 	switch {
 	case len(r.Forecast) > 0:
 		return ""
+	case r.NotLithium:
+		return "It doesn't read like a single lithium cell, so the sunshine model doesn't apply."
 	case r.Mains:
 		return "It looks like mains power or a very big battery, so sunshine makes no difference to forecast."
 	case r.LatestAt.IsZero():
@@ -220,6 +230,8 @@ func (r Result) NoForecastReason() string {
 		return fmt.Sprintf("It needs at least %d full days of readings with weather to learn how this battery responds to sunshine, and has %s.", minFitDays, days)
 	case r.NoFitReason == ReasonSameSun:
 		return "Every day so far has had much the same sunshine, so it can't yet tell how much the sun helps. A mix of bright and dull days will sort that out."
+	case r.NoFitReason == ReasonKeptFull:
+		return "The panel has topped it up to full on most days. That's good, but it means it hasn't yet shown how it copes with less sun, so there's nothing to forecast from. A run of duller days will teach it."
 	case r.NoFitReason == ReasonNoFollow:
 		return "Its charge doesn't follow the sunshine, which usually means a full or very big battery, mains power, or a panel that isn't charging."
 	case r.Fit != nil:
@@ -239,7 +251,7 @@ func (r Result) ForecastText(loc *time.Location) string {
 	}
 	dull := 0
 	for _, f := range r.Forecast {
-		if f.NetMV < 0 {
+		if f.NetPct < 0 {
 			dull++
 		}
 	}

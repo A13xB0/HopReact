@@ -70,6 +70,7 @@ type Server struct {
 	// weather to go with it. Either can be nil.
 	Scope   *corescope.Client
 	Weather *weather.Service
+	Climate *weather.Climate
 
 	// One template set PER PAGE, not one for everything. Each page file
 	// defines its own {{define "content"}}, and parsing them all into a

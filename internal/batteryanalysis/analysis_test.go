@@ -21,12 +21,12 @@ var (
 	levels = alert.BatteryLevels{LowMV: 3650, CriticalMV: 3500}
 )
 
-// The simulated repeater draws loadPerStep every 10 minutes and gains
-// gainPerKWh for each kWh/m² of sun, so its true break-even is
-// loadPerDay / gainPerKWh.
+// The simulated repeater draws loadPerStep of its charge (%) every 10
+// minutes and gains gainPerKWh for each kWh/m² of sun, as a real cell does,
+// so its true break-even is loadPerDay / gainPerKWh.
 const (
-	loadPerStep = 0.29 // mV
-	gainPerKWh  = 45.0 // mV
+	loadPerStep = 0.0417 // % of charge
+	gainPerKWh  = 6.43   // % of charge
 	loadPerDay  = loadPerStep * 6 * 24
 )
 
@@ -49,17 +49,18 @@ type sim struct {
 // stops charging from that time on (zero means never).
 func simulate(v0 float64, panelDead time.Time) sim {
 	var s sim
-	v := v0
+	pct := SoC(v0)
 	step := 10 * time.Minute
 	for t := start; !t.After(now); t = t.Add(step) {
 		charging := panelDead.IsZero() || t.Before(panelDead)
 		// Mean sun over this step, from its midpoint.
 		w := sunAt(t.Add(step / 2))
-		v -= loadPerStep
+		pct -= loadPerStep
 		if charging {
-			v += gainPerKWh * w * step.Hours() / 1000
+			pct += gainPerKWh * w * step.Hours() / 1000
 		}
-		v = math.Min(v, 4200)
+		pct = math.Max(0, math.Min(pct, 100))
+		v := VoltsFor(pct)
 		if t.Minute() == 0 {
 			s.samples = append(s.samples, alert.Sample{At: t, MV: int(math.Round(v))})
 		}
@@ -154,8 +155,16 @@ func TestForecastWarnsBeforeLow(t *testing.T) {
 	if len(r.Crossings) == 0 {
 		t.Fatalf("starting at %.0f mV a dull week should reach low; forecast %+v", r.StartMV, r.Forecast)
 	}
-	if r.Crossings[0].Level != "low" {
-		t.Fatalf("first crossing = %+v", r.Crossings[0])
+	var low, crit time.Time
+	for _, c := range r.Crossings {
+		if c.Level == "low" {
+			low = c.Day
+		} else {
+			crit = c.Day
+		}
+	}
+	if low.IsZero() || (!crit.IsZero() && crit.Before(low)) {
+		t.Fatalf("crossings = %+v", r.Crossings)
 	}
 	if !strings.Contains(r.ForecastText(time.UTC), "could be below low (3.65 V)") {
 		t.Fatalf("forecast text = %q", r.ForecastText(time.UTC))
@@ -315,7 +324,7 @@ func TestNearFullDullDaysAreNotMains(t *testing.T) {
 	if r.Mains {
 		t.Fatal("a battery whose charge follows the sun isn't mains")
 	}
-	if r.Fit == nil {
+	if r.Fit == nil && !r.KeptFull {
 		t.Fatalf("no fit: %s", r.NoFitReason)
 	}
 }
@@ -399,5 +408,70 @@ func TestFacts(t *testing.T) {
 	}
 	if be.Value != "Not yet" || !strings.Contains(be.Note, "needs 5 full days, has") {
 		t.Errorf("no fit yet: %+v", be)
+	}
+}
+
+func TestSoCRoundTrip(t *testing.T) {
+	for _, mv := range []float64{3300, 3650, 3700, 3800, 3850, 3900, 4000, 4100, 4150, 4199} {
+		if got := VoltsFor(SoC(mv)); math.Abs(got-mv) > 0.5 {
+			t.Errorf("%v mV -> %.1f%% -> %.1f mV", mv, SoC(mv), got)
+		}
+	}
+	// The flat middle: 150 mV holds a third of the charge, the top 250 mV
+	// only a fifth.
+	if mid := SoC(3850) - SoC(3700); mid < 25 || mid > 45 {
+		t.Errorf("3.70 to 3.85 V is %.0f%% of charge", mid)
+	}
+	if top := SoC(4200) - SoC(3950); top < 25 || top > 35 {
+		t.Errorf("3.95 to 4.20 V is %.0f%% of charge", top)
+	}
+}
+
+func TestNotLithium(t *testing.T) {
+	in := input(simulate(3995, time.Time{}))
+	for i := range in.Samples {
+		if i%5 == 0 {
+			in.Samples[i].MV = 4620 // USB 5 V through a divider
+		}
+	}
+	r := Analyse(in)
+	if !r.NotLithium || r.Fit != nil || len(r.Forecast) != 0 || !r.Unmodelled() {
+		t.Fatalf("not lithium = %v, fit %v", r.NotLithium, r.Fit)
+	}
+	if v := r.Verdict(time.UTC); v.Label != "Not a single lithium cell" {
+		t.Fatalf("verdict %+v", v)
+	}
+}
+
+func TestGlitchesDontSetFull(t *testing.T) {
+	in := input(simulate(3995, time.Time{}))
+	in.Samples[40].MV = 4700 // one bad reading
+	r := Analyse(in)
+	if r.NotLithium || r.Fit == nil {
+		t.Fatalf("one glitch shouldn't change anything: not lithium %v, fit %v (%s)", r.NotLithium, r.Fit, r.NoFitReason)
+	}
+	if r.CeilingMV > 4200 {
+		t.Fatalf("ceiling %d", r.CeilingMV)
+	}
+}
+
+func TestKeptFull(t *testing.T) {
+	// A big panel: it reaches full every day and holds there.
+	var s []alert.Sample
+	for tm := start; tm.Before(now); tm = tm.Add(time.Hour) {
+		el := sun.Elevation(tm, lat, lon)
+		mv := 4120
+		if el > 5 {
+			mv = 4200
+		}
+		s = append(s, alert.Sample{At: tm, MV: mv})
+	}
+	r := Analyse(Input{Samples: s, From: start, Now: now, HasPosition: true, Lat: lat, Lon: lon,
+		Weather: simulate(3995, time.Time{}).hours, Levels: levels, Loc: time.UTC})
+	if !r.KeptFull || r.Fit != nil || r.Mains {
+		t.Fatalf("kept full %v, fit %v, mains %v, reason %q", r.KeptFull, r.Fit, r.Mains, r.NoFitReason)
+	}
+	if !strings.Contains(r.NoForecastReason(), "topped it up to full") {
+		t.Fatalf("reason %q", r.NoForecastReason())
 	}
 }

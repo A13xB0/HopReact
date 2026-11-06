@@ -116,6 +116,8 @@ func main() {
 		wx = &weather.Service{Client: &weather.Client{BaseURL: cfg.Battery.WeatherURL,
 			HTTP: &http.Client{Timeout: 10 * time.Second}}, Cache: st, Now: time.Now}
 		srv.Weather = wx
+		srv.Climate = &weather.Climate{Client: &weather.Client{BaseURL: cfg.Battery.WeatherArchiveURL,
+			HTTP: &http.Client{Timeout: 30 * time.Second}}, Cache: st, Now: time.Now}
 	}
 
 	// The services the mesh depends on but that HopReact cannot infer from
@@ -151,7 +153,7 @@ func main() {
 		},
 	}
 	nt := &notify.Notifier{Store: st, Sender: dc, Log: log, BaseURL: cfg.Site.BaseURL, Now: time.Now,
-		ScopeURL: cfg.CoreScope.APIURL, Loc: cfg.Battery.Location(), Weather: wx, Scope: scope}
+		ScopeURL: cfg.CoreScope.APIURL, Loc: cfg.Battery.Location(), Weather: wx, Scope: scope, Climate: srv.Climate}
 
 	pollTicker := time.NewTicker(cfg.Poll.Interval)
 	defer pollTicker.Stop()

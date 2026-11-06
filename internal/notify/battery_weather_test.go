@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"hopreact/internal/alert"
+	"hopreact/internal/batteryanalysis"
 	"hopreact/internal/corescope"
 	"hopreact/internal/poller"
 	"hopreact/internal/store"
@@ -40,9 +41,11 @@ func wxSamples() [][2]int64 { return wxSamplesFor(7) }
 
 func wxSamplesFor(days int) [][2]int64 {
 	var pts [][2]int64
-	v := 3800.0
+	pct := batteryanalysis.SoC(3800)
 	for tm := t0.Add(-time.Duration(days) * 24 * time.Hour); !tm.After(t0); tm = tm.Add(10 * time.Minute) {
-		v += -0.4 + 9*wxSun(tm.Add(5*time.Minute))/6/1000
+		pct += -0.05 + 1.5*wxSun(tm.Add(5*time.Minute))/6/1000
+		pct = math.Max(0, math.Min(pct, 100))
+		v := batteryanalysis.VoltsFor(pct)
 		if tm.Minute() == 0 {
 			pts = append(pts, [2]int64{tm.Unix(), int64(math.Round(v))})
 		}
@@ -166,6 +169,23 @@ func TestBatteryAlertForecastLearnsFromCoreScope(t *testing.T) {
 	}))
 	defer cs.Close()
 	n.Scope = corescope.NewClient(cs.URL, 5*time.Second, nil)
+	arch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		from, _ := time.Parse("2006-01-02", r.URL.Query().Get("start_date"))
+		to, _ := time.Parse("2006-01-02", r.URL.Query().Get("end_date"))
+		var times []int64
+		var temp, cloud, sw []float64
+		for tm := from.Add(time.Hour); tm.Before(to.Add(25 * time.Hour)); tm = tm.Add(time.Hour) {
+			var s float64
+			for m := 5; m < 60; m += 10 {
+				s += wxSun(tm.Add(-time.Hour + time.Duration(m)*time.Minute))
+			}
+			times, sw, cloud, temp = append(times, tm.Unix()), append(sw, s/6), append(cloud, 50), append(temp, 15)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"hourly": map[string]any{
+			"time": times, "temperature_2m": temp, "cloud_cover": cloud, "shortwave_radiation": sw}})
+	}))
+	defer arch.Close()
+	n.Climate = &weather.Climate{Client: &weather.Client{BaseURL: arch.URL}, Cache: st, Now: n.Now}
 
 	la, lo := wxLat, wxLon
 	if _, err := st.UpsertTargets(ctx, []corescope.Observation{{Kind: corescope.KindNode, Key: key,
@@ -186,11 +206,14 @@ func TestBatteryAlertForecastLearnsFromCoreScope(t *testing.T) {
 	if _, err := n.DrainOnce(ctx, 10); err != nil {
 		t.Fatal(err)
 	}
-	found := false
+	fields := map[string]string{}
 	for _, f := range rec.msgs[0].Embeds[0].Fields {
-		found = found || (f.Name == "Next 7 days" && strings.Contains(f.Value, "Expect"))
+		fields[f.Name] = f.Value
 	}
-	if !found {
+	if !strings.Contains(fields["Next 7 days"], "Expect") {
 		t.Fatal("the forecast should learn from CoreScope's 30 days when the alert carries only 3")
+	}
+	if m := fields["Next 3 months"]; !strings.Contains(m, "shut off") {
+		t.Fatalf("Next 3 months = %q", m)
 	}
 }

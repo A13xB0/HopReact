@@ -10,12 +10,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"hopreact/internal/batteryanalysis"
 	"hopreact/internal/config"
 	"hopreact/internal/corescope"
 	"hopreact/internal/discord"
@@ -64,10 +66,13 @@ func fakeScope(t *testing.T, fail *atomic.Bool) *httptest.Server {
 		Temperature *float64 `json:"temperature_c,omitempty"`
 	}
 	var all []sample
-	v := 3950.0
+	// It drains in charge, like a real cell, and stays below full so there
+	// is always something to learn from.
+	pct := batteryanalysis.SoC(3900)
 	for tm := anNow.Add(-anFromDays * 24 * time.Hour); !tm.After(anNow); tm = tm.Add(10 * time.Minute) {
-		v += -0.29 + 45*anSun(tm.Add(5*time.Minute))/6/1000
-		v = math.Min(v, 4200)
+		pct += -0.0417 + 6.43*anSun(tm.Add(5*time.Minute))/6/1000
+		pct = math.Max(0, math.Min(pct, 100))
+		v := batteryanalysis.VoltsFor(pct)
 		if tm.Minute() == 0 {
 			temp := 9 + 4*math.Sin(float64(tm.Hour()-9)/24*2*math.Pi)
 			sm := sample{Timestamp: tm.Format(time.RFC3339), BatteryMV: int(math.Round(v))}
@@ -131,6 +136,28 @@ func fakeWeather(t *testing.T, calls *atomic.Int32, fail *atomic.Bool) *httptest
 	}))
 }
 
+// fakeArchive serves past years from the same simulation, at any dates.
+func fakeArchive(t *testing.T) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		from, _ := time.Parse("2006-01-02", r.URL.Query().Get("start_date"))
+		to, _ := time.Parse("2006-01-02", r.URL.Query().Get("end_date"))
+		var times []int64
+		var temp, cloud, sunW []float64
+		for tm := from.Add(time.Hour); tm.Before(to.Add(25 * time.Hour)); tm = tm.Add(time.Hour) {
+			var s float64
+			for m := 5; m < 60; m += 10 {
+				s += anSun(tm.Add(-time.Hour + time.Duration(m)*time.Minute))
+			}
+			times = append(times, tm.Unix())
+			sunW = append(sunW, math.Round(s/6))
+			cloud = append(cloud, math.Round(100*anCloud(tm.Add(-time.Minute))))
+			temp = append(temp, anAirTemp(tm))
+		}
+		json.NewEncoder(w).Encode(map[string]any{"hourly": map[string]any{
+			"time": times, "temperature_2m": temp, "cloud_cover": cloud, "shortwave_radiation": sunW}})
+	}))
+}
+
 type anFixture struct {
 	srv     *Server
 	st      *store.Store
@@ -169,6 +196,9 @@ func newAnalyse(t *testing.T, withPosition bool) anFixture {
 	}
 	srv.Scope = corescope.NewClient(cs.URL, 5*time.Second, nil)
 	srv.Weather = &weather.Service{Client: &weather.Client{BaseURL: wx.URL}, Cache: st, Now: st.Now}
+	arch := fakeArchive(t)
+	t.Cleanup(arch.Close)
+	srv.Climate = &weather.Climate{Client: &weather.Client{BaseURL: arch.URL}, Cache: st, Now: st.Now}
 	f.srv, f.h = srv, srv.Routes()
 
 	obs := corescope.Observation{Kind: corescope.KindNode, Key: anKey, Name: "G0BAZ Washington", Role: "repeater", LastSeen: anNow}
@@ -459,6 +489,9 @@ func TestAnalyseWeekWithGapStillForecasts(t *testing.T) {
 	f.srv.Scope = corescope.NewClient(srv.URL, 5*time.Second, nil)
 	_, body := f.get(t, f.path("?days=7&forecast=1"))
 	if !strings.Contains(body, `class="ac-proj"`) || strings.Contains(body, "Not enough data to forecast") {
+		for _, m := range regexp.MustCompile(`(?s)class="notice">(.*?)</p>|<small>([^<]*)</small>`).FindAllStringSubmatch(body, -1) {
+			t.Log(m[1] + m[2])
+		}
 		t.Fatal("the 7-day view should forecast from the longer history despite the gap")
 	}
 }
@@ -511,5 +544,28 @@ func TestAnalyseColdWithoutRepeaterTemps(t *testing.T) {
 	}
 	if strings.Contains(body, `class="ac-dev-exp"`) || strings.Contains(body, "Expected repeater temperature") {
 		t.Fatal("no expected repeater temperature line without its readings")
+	}
+}
+
+func TestAnalyseOutlook(t *testing.T) {
+	f := newAnalyse(t, true)
+	_, body := f.get(t, f.path(""))
+	for _, want := range []string{"Next 3 months", "the same weeks of the last 10 years", `class="ac ol"`,
+		"shut off", "learned from", "of 30 runs"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("outlook is missing %q", want)
+		}
+	}
+	if !strings.Contains(body, "Likely to") && !strings.Contains(body, "Unlikely to") && !strings.Contains(body, "Shouldn&#39;t") {
+		t.Error("no outlook sentences")
+	}
+}
+
+func TestAnalyseOutlookExplainsWhenItCant(t *testing.T) {
+	f := newAnalyse(t, true)
+	f.srv.Scope = corescope.NewClient(fakeScopeFrom(t, anNow.Add(-3*24*time.Hour)).URL, 5*time.Second, nil)
+	_, body := f.get(t, f.path(""))
+	if !strings.Contains(body, "Next 3 months") || !strings.Contains(body, "needs at least 5 full days") || strings.Contains(body, `class="ac ol"`) {
+		t.Fatal("with too little history the outlook says why instead of drawing")
 	}
 }

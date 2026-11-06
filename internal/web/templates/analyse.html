@@ -40,8 +40,8 @@
 .ac .ac-air{fill:none;stroke:var(--muted);stroke-width:1.4;stroke-dasharray:4 3}
 .ac .ac-dev{fill:none;stroke:var(--orange);stroke-width:1.6}
 .ac .ac-cross{stroke:var(--warn);stroke-width:1}
-.ac .ac-proj{fill:none;stroke:var(--text);stroke-width:2;stroke-dasharray:2 4;stroke-linecap:round}
-.ac .ac-band{fill:#5aa9ff;opacity:.18}
+.ac .ac-proj,.ac .ol-mid{fill:none;stroke:var(--text);stroke-width:2;stroke-dasharray:2 4;stroke-linecap:round}
+.ac .ac-band,.ac .ol-band{fill:#5aa9ff;opacity:.18}
 .ac .ac-nowline{stroke:var(--muted);stroke-width:1}
 .ac .ac-nowlabel{fill:var(--text)}
 .ac .ac-frozen{fill:#7dd3fc;opacity:.28}
@@ -51,6 +51,8 @@
 .ac .ac-dev-exp{fill:none;stroke:var(--orange);stroke-width:1.6;stroke-dasharray:5 4;opacity:.8}
 .legend i.lg-exp{background:transparent;border:0;border-top:2px dashed var(--orange);border-radius:0;height:0;vertical-align:3px}
 .ledger .frz{color:#7dd3fc;cursor:help}
+.ac .ac-shut{stroke:var(--muted);stroke-width:1.2;stroke-dasharray:3 4}
+.outlook{margin:.7rem 0 0;padding-left:1.1rem;display:grid;gap:.3rem;font-size:.92rem}
 .ac .ac-noproj{fill:var(--text);font-size:13px;font-weight:600}
 .fc-toggle{display:inline-flex;gap:.45rem;align-items:center;font-size:.85rem;color:var(--muted);text-decoration:none}
 .fc-toggle:hover{color:var(--text)}
@@ -195,6 +197,28 @@
     <p style="margin:.6rem 0 0"><b>Not enough data to forecast yet.</b></p>
     <p class="small" style="margin:.3rem 0 0">{{$a.NoForecast}}</p>
   </div>
+  {{end}}
+</div>
+{{end}}
+
+{{if or $a.Outlook $a.OutlookNote}}
+<div class="card">
+  <div class="row spread">
+    <h3 style="margin:0">Next 3 months</h3>
+    {{with $a.Outlook}}<span class="small">The weather forecast, then the same weeks of the last {{.Years}} years</span>{{end}}
+  </div>
+  {{with $a.Outlook}}
+  <div class="chart-wrap">{{.Chart}}</div>
+  <div class="legend">
+    <span><i class="lg-proj"></i>Middle estimate and the range holding 4 in 5 of {{.Runs}} runs</span>
+    <span><i style="background:var(--warn);border-color:var(--warn)"></i>Low</span>
+    <span><i style="background:var(--bad);border-color:var(--bad)"></i>Critical</span>
+    <span><i style="background:var(--muted);border-color:var(--muted)"></i>Shuts off</span>
+  </div>
+  <ul class="outlook">{{range .Lines}}<li>{{.}}</li>{{end}}</ul>
+  <p class="small" style="margin:.4rem 0 0"><b>{{.Confidence}}.</b> Each run replays one past year's weather with a cautious, middling or generous view of the panel. It assumes the repeater keeps drawing what it does now, and a battery holds a little less in hard frost than this allows for.</p>
+  {{else}}
+  <p class="small" style="margin:.6rem 0 0">{{$a.OutlookNote}}</p>
   {{end}}
 </div>
 {{end}}

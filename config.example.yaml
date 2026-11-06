@@ -133,6 +133,9 @@ battery:
   # are worked out here from the repeater's advertised position.
   weather: false
   weather_url: https://api.open-meteo.com
+  # Open-Meteo's historical archive. The 3-month outlook runs each battery
+  # through the last 10 years' weather for the coming weeks.
+  weather_archive_url: https://archive-api.open-meteo.com
 
 # A public status board at /status. Off by default — publishing your mesh
 # should be a decision, not a surprise.

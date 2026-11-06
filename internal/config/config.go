@@ -274,8 +274,11 @@ type BatteryConfig struct {
 	// alerts. Positions are rounded to 0.1° before they are sent. Sunrise,
 	// sunset and twilight are worked out locally and need no switch.
 	Weather bool `yaml:"weather"`
-	// WeatherURL is Open-Meteo's address, changeable for a self-hosted copy.
-	WeatherURL string `yaml:"weather_url"`
+	// WeatherURL is Open-Meteo's address, changeable for a self-hosted copy,
+	// and WeatherArchiveURL its historical archive, which the 3-month
+	// outlook replays past winters from.
+	WeatherURL        string `yaml:"weather_url"`
+	WeatherArchiveURL string `yaml:"weather_archive_url"`
 }
 
 // Location is the battery timezone, falling back to UTC if it can't be
@@ -342,13 +345,14 @@ func Default() Config {
 			MaxWatchesPerUser:   50,
 		},
 		Battery: BatteryConfig{
-			Enabled:         false,
-			CheckEvery:      30 * time.Minute,
-			ConfirmReadings: 2,
-			RecoverMarginMV: 100,
-			OverchargeMV:    4250,
-			Timezone:        "Europe/London",
-			WeatherURL:      "https://api.open-meteo.com",
+			Enabled:           false,
+			CheckEvery:        30 * time.Minute,
+			ConfirmReadings:   2,
+			RecoverMarginMV:   100,
+			OverchargeMV:      4250,
+			Timezone:          "Europe/London",
+			WeatherURL:        "https://api.open-meteo.com",
+			WeatherArchiveURL: "https://archive-api.open-meteo.com",
 		},
 	}
 }
@@ -509,8 +513,10 @@ func (b BatteryConfig) validate() error {
 		return fmt.Errorf("battery.check_every must be at least %s, got %s", MinPollInterval, b.CheckEvery)
 	}
 	if b.Weather {
-		if u, err := url.Parse(b.WeatherURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-			return fmt.Errorf("battery.weather_url must be an http(s) URL, got %q", b.WeatherURL)
+		for name, v := range map[string]string{"weather_url": b.WeatherURL, "weather_archive_url": b.WeatherArchiveURL} {
+			if u, err := url.Parse(v); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+				return fmt.Errorf("battery.%s must be an http(s) URL, got %q", name, v)
+			}
 		}
 	}
 	if b.ConfirmReadings < 1 {

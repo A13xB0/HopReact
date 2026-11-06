@@ -55,6 +55,8 @@ type Notifier struct {
 	// Scope, when set, gives that forecast a longer history to learn from
 	// than the week an alert carries.
 	Scope *corescope.Client
+	// Climate adds the 3-month outlook to low and critical alerts.
+	Climate *weather.Climate
 }
 
 // DrainOnce sends everything currently due.

@@ -101,8 +101,12 @@ func (n *Notifier) batterySection(ctx context.Context, userID int64, items []pol
 					files = append(files, discord.File{Name: name, ContentType: "image/png", Data: png})
 					e := n.batteryEmbed(it, tr, lv, at, loc, name)
 					if hasPos && (lvl == "low" || lvl == "critical") {
-						if txt := n.weekAhead(ctx, it.TargetKey, samples, lv, at, loc, lat, lon); txt != "" {
-							e.Fields = append(e.Fields, discord.EmbedField{Name: "Next 7 days", Value: txt})
+						week, months := n.ahead(ctx, it.TargetKey, samples, lv, at, loc, lat, lon)
+						if week != "" {
+							e.Fields = append(e.Fields, discord.EmbedField{Name: "Next 7 days", Value: week})
+						}
+						if months != "" {
+							e.Fields = append(e.Fields, discord.EmbedField{Name: "Next 3 months", Value: months})
 						}
 					}
 					if link := n.analyseLink(ctx, userID, it.TargetKey); link != "" {
@@ -132,19 +136,20 @@ func (n *Notifier) position(ctx context.Context, key string) (float64, float64, 
 	return *t.Lat, *t.Lon, true
 }
 
-// weekAhead is the forecast sentence for an alert, or "" when there's no
-// weather or not enough history for a break-even yet.
-func (n *Notifier) weekAhead(ctx context.Context, key string, samples []alert.Sample, lv alert.BatteryLevels,
-	at time.Time, loc *time.Location, lat, lon float64) string {
+// ahead is the forecast sentence for an alert and when the 3-month outlook
+// has it shutting off. Either is "" when there's no weather, or not enough
+// history for a break-even yet.
+func (n *Notifier) ahead(ctx context.Context, key string, samples []alert.Sample, lv alert.BatteryLevels,
+	at time.Time, loc *time.Location, lat, lon float64) (week, months string) {
 	if n.Weather == nil {
-		return ""
+		return "", ""
 	}
-	wctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	wctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	res, err := n.Weather.Hours(wctx, lat, lon, at.Add(-9*24*time.Hour), at.Add(10*24*time.Hour))
 	if err != nil {
 		n.Log.Warn("no weather for battery alert", "err", err)
-		return ""
+		return "", ""
 	}
 	learnFrom := at.Add(-7 * 24 * time.Hour)
 	var temps []corescope.TempSample
@@ -161,7 +166,23 @@ func (n *Notifier) weekAhead(ctx context.Context, key string, samples []alert.Sa
 	}
 	r := batteryanalysis.Analyse(batteryanalysis.Input{Samples: samples, From: at.Add(-7 * 24 * time.Hour), Now: at,
 		HasPosition: true, Lat: lat, Lon: lon, Weather: res.Hours, Levels: lv, Loc: loc, FitFrom: learnFrom, Temps: temps})
-	return r.ForecastText(loc)
+	week = r.ForecastText(loc)
+	if n.Climate == nil || r.Fit == nil {
+		return week, ""
+	}
+	years, err := n.Climate.Years(wctx, lat, lon, at, at.Add((batteryanalysis.OutlookDays+2)*24*time.Hour))
+	if err != nil {
+		n.Log.Warn("no past weather for battery outlook", "err", err)
+		return week, ""
+	}
+	if o := r.Outlook(res.Hours, years, lv, loc); o != nil {
+		for _, l := range o.Levels {
+			if l.Name == "shut off" {
+				months = l.Text(o.Runs, loc)
+			}
+		}
+	}
+	return week, months
 }
 
 // analyseLink is the person's Analyse battery page for a repeater, if they

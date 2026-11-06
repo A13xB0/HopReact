@@ -43,7 +43,30 @@ const (
 	// and days different enough in sunshine to tell the slope from noise.
 	minFitDays      = 5
 	minFitSpreadKWh = 0.4
-	minSpreadMV     = 5
+	// minSpreadPct is the least day-to-day scatter assumed, in % of charge,
+	// and spreadZ turns a median scatter into a range that holds the real
+	// outcome about four times in five.
+	minSpreadPct = 0.75
+	spreadZ      = 1.9
+
+	// A day that held within fullMarginMV of the highest the battery reaches,
+	// for at least fullReads readings, was topped up to full: the charger
+	// stopped, so its sunshine says nothing about how much more the panel
+	// could give. One passing peak isn't full, and the highest only counts
+	// as full when it is at least fullFloorMV.
+	fullMarginMV = 25
+	fullFloorMV  = 4100
+	fullReads    = 2
+
+	// A single lithium cell can't read above 4.2 V for long. When more than
+	// notLithiumFrac of readings are above notLithiumMV, it's USB power or a
+	// different battery, and none of this applies.
+	notLithiumMV   = 4350
+	notLithiumFrac = 0.05
+
+	// maxBreakEvenKWh is more sun than a clear UK midsummer day gives. A
+	// break-even above it means the charge doesn't really follow the sun.
+	maxBreakEvenKWh = 8
 
 	// A day with at least panelSunKWh of sun that gains less than
 	// panelGainMV, while the battery has room to charge, is suspicious. Two
@@ -112,6 +135,9 @@ type Day struct {
 	MorningLowMV int // lowest reading around this sunrise; 0 if unknown
 	HighMV       int // highest from sunrise to after sunset; 0 if unknown
 	NextLowMV    int // lowest around the next sunrise; 0 if unknown
+	// Full is set when the battery was topped up to full that day, which
+	// caps its gain, so the day isn't learned from.
+	Full bool
 
 	HasGain, HasOvernight, HasNet bool
 	GainMV, OvernightMV, NetMV    int
@@ -123,20 +149,46 @@ type Day struct {
 // Daylight is how long the sun was up.
 func (d Day) Daylight() time.Duration { return d.Set.Sub(d.Rise) }
 
-// Fit is the straight line from a day's sunshine to its net change.
+// Fit is the straight line from a day's usable sunshine to its net change
+// in charge, in % of a full battery.
 type Fit struct {
-	SlopeMVPerKWh float64
-	InterceptMV   float64
+	SlopePctPerKWh float64
+	InterceptPct   float64 // the net change on a day with no sun: the load
 	// BreakEvenKWh is the sunshine that holds the battery level. Zero or
 	// less means it gains even on the dullest days seen.
 	BreakEvenKWh float64
-	// SpreadMV is how far a typical day lands from the line.
-	SpreadMV float64
-	Days     int
+	// SpreadPct is how far a typical day lands from the line, and
+	// SlopeSpread how unsure the slope itself is (half its middle range).
+	SpreadPct   float64
+	SlopeSpread float64
+	Days        int
+	// MeanKWh is the average usable sun of the days learned from: a
+	// steeper or shallower line still has to pass through the middle of
+	// them.
+	MeanKWh float64
 }
 
-// NetFor is the expected net change for a day with sunKWh of sun.
-func (f Fit) NetFor(sunKWh float64) float64 { return f.InterceptMV + f.SlopeMVPerKWh*sunKWh }
+// withSlope is the same line with another slope, pivoted on the middle of
+// the days it was learned from.
+func (f Fit) withSlope(m float64) Fit {
+	g := f
+	g.SlopePctPerKWh = m
+	g.InterceptPct = f.InterceptPct + (f.SlopePctPerKWh-m)*f.MeanKWh
+	return g
+}
+
+// NetFor is the expected net change in charge for a day with sunKWh of
+// usable sun.
+func (f Fit) NetFor(sunKWh float64) float64 { return f.InterceptPct + f.SlopePctPerKWh*sunKWh }
+
+// spread is the likely range, either side, after k days that had cumKWh of
+// usable sun between them: day-to-day scatter grows with the square root of
+// the days, slope uncertainty with the sunshine it applies to.
+func (f Fit) spread(k, cumKWh float64) float64 {
+	day := spreadZ * f.SpreadPct * math.Sqrt(k)
+	slope := spreadZ * f.SlopeSpread * cumKWh
+	return math.Sqrt(day*day + slope*slope)
+}
 
 // ForecastDay is one projected day.
 type ForecastDay struct {
@@ -148,10 +200,15 @@ type ForecastDay struct {
 	// Morning is the next sunrise, when the projected low applies.
 	Morning time.Time
 	SunKWh  float64
-	NetMV   float64
+	// NetPct is the expected change in charge over the day, and NetMV what
+	// that does to the morning low.
+	NetPct float64
+	NetMV  float64
 	// MidMV is the projected low at the next sunrise, LowMV and HighMV its
 	// likely range.
 	MidMV, LowMV, HighMV float64
+	// MidPct, LowPct, HighPct are the same as charge.
+	MidPct, LowPct, HighPct float64
 }
 
 // Crossing is the first forecast day whose likely range reaches a level.
@@ -181,7 +238,16 @@ type Result struct {
 	StartAt   time.Time
 	Crossings []Crossing
 
-	Mains      bool
+	Mains bool
+	// NotLithium is set when the readings go higher than one lithium cell
+	// can, and KeptFull when the battery reached full on most days, so the
+	// break-even can't be learned yet.
+	NotLithium bool
+	KeptFull   bool
+	FullDays   int
+	// CeilingMV is the level the charger stops at: the highest the battery
+	// reaches, when that is plainly full, otherwise 4.2 V.
+	CeilingMV  int
 	PanelFault bool
 	// PanelDay is the latest suspicious day, when PanelFault is set.
 	PanelDay Day
@@ -210,12 +276,19 @@ const maxStartAge = 24 * time.Hour
 // Analyse works through the readings.
 func Analyse(in Input) Result {
 	var r Result
+	r.NotLithium = notLithium(within(in.Samples, minTime(in.From, in.FitFrom), in.Now))
+	if !r.NotLithium {
+		// The odd reading above what a lithium cell can reach is a glitch,
+		// and would otherwise pose as the battery's full level.
+		in.Samples = dropGlitches(in.Samples)
+	}
 	samples := within(in.Samples, in.From, in.Now)
 	if n := len(samples); n > 0 {
 		r.LatestMV, r.LatestAt = samples[n-1].MV, samples[n-1].At
 		r.age = in.Now.Sub(r.LatestAt)
 	}
 	r.Mains = looksMains(samples, in.Now)
+	r.CeilingMV = alert.FullMV
 	r.HasNet, r.NetMV, r.NetSpan = netChange(samples)
 
 	if !in.HasPosition {
@@ -229,7 +302,9 @@ func Analyse(in Input) Result {
 	}
 	r.cold = newColdModel(in.Temps, in.Weather)
 	r.TempOffsetC, r.HasTempOffset = r.cold.offset, r.cold.hasOffset
-	allDays := ledger(within(in.Samples, learn.From, in.Now), learn, r.cold)
+	learnSamples := within(in.Samples, learn.From, in.Now)
+	allDays := ledger(learnSamples, learn, r.cold)
+	r.CeilingMV = markFull(allDays, learnSamples)
 	for _, d := range allDays {
 		if !d.Set.Before(in.From) {
 			r.Days = append(r.Days, d)
@@ -246,20 +321,27 @@ func Analyse(in Input) Result {
 	}
 	r.PanelFault, r.PanelDay = panelFault(r.Days)
 	r.Fit, r.NoFitReason = fit(allDays)
+	r.KeptFull = r.NoFitReason == ReasonKeptFull
+	for _, d := range r.Days {
+		if d.Full {
+			r.FullDays++
+		}
+	}
 	// A few flat days near full can look like mains, but a battery whose
-	// charge follows the sunshine over the longer history is solar.
-	if r.Mains && r.Fit != nil {
+	// charge follows the sunshine over the longer history is solar, and so
+	// is one the panel keeps topping up.
+	if r.Mains && (r.Fit != nil || r.KeptFull) {
 		r.Mains = false
 	}
-	if r.Mains {
-		r.Fit, r.NoFitReason = nil, ""
+	if r.Unmodelled() {
+		r.Fit, r.NoFitReason, r.KeptFull = nil, "", false
 		return r
 	}
 	if r.Fit != nil {
 		for _, d := range r.Days {
 			if d.HasNet && d.HasWeather {
 				r.CompleteDays++
-				if d.UsableKWh >= r.Fit.BreakEvenKWh {
+				if d.Full || d.UsableKWh >= r.Fit.BreakEvenKWh {
 					r.BrokeEven++
 				}
 			}
@@ -267,6 +349,62 @@ func Analyse(in Input) Result {
 		forecast(&r, samples, in)
 	}
 	return r
+}
+
+// Unmodelled is set for a repeater the sunshine model doesn't fit at all:
+// mains power, or something other than a single lithium cell.
+func (r Result) Unmodelled() bool { return r.Mains || r.NotLithium }
+
+func minTime(a, b time.Time) time.Time {
+	if !b.IsZero() && b.Before(a) {
+		return b
+	}
+	return a
+}
+
+func dropGlitches(s []alert.Sample) []alert.Sample {
+	out := make([]alert.Sample, 0, len(s))
+	for _, x := range s {
+		if x.MV <= notLithiumMV {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func notLithium(s []alert.Sample) bool {
+	high := 0
+	for _, x := range s {
+		if x.MV > notLithiumMV {
+			high++
+		}
+	}
+	return len(s) > 0 && float64(high) > notLithiumFrac*float64(len(s))
+}
+
+// markFull finds the level the battery tops out at and marks the days that
+// held there. It returns that level.
+func markFull(days []Day, s []alert.Sample) int {
+	ceiling := 0
+	for _, d := range days {
+		ceiling = max(ceiling, d.HighMV)
+	}
+	if ceiling < fullFloorMV {
+		return alert.FullMV
+	}
+	for i, d := range days {
+		if d.HighMV < ceiling-fullMarginMV {
+			continue
+		}
+		near := 0
+		for _, x := range s {
+			if !x.At.Before(d.Rise) && !x.At.After(d.Set.Add(highAfterSet)) && x.MV >= ceiling-fullMarginMV {
+				near++
+			}
+		}
+		days[i].Full = near >= fullReads
+	}
+	return min(ceiling, alert.FullMV)
 }
 
 func within(s []alert.Sample, from, to time.Time) []alert.Sample {
@@ -462,18 +600,31 @@ const (
 	ReasonFewDays  = "needs at least 5 full days with weather"
 	ReasonSameSun  = "needs a mix of sunny and dull days"
 	ReasonNoFollow = "can't, because its charge doesn't follow the sunshine"
+	ReasonKeptFull = "needs some days it doesn't reach full"
 )
 
 func fit(days []Day) (*Fit, string) {
 	var pts [][2]float64
 	lo, hi := math.Inf(1), math.Inf(-1)
+	usable, full := 0, 0
 	for _, d := range days {
-		if d.HasNet && d.HasWeather {
-			pts = append(pts, [2]float64{d.UsableKWh, float64(d.NetMV)})
-			lo, hi = math.Min(lo, d.UsableKWh), math.Max(hi, d.UsableKWh)
+		if !d.HasNet || !d.HasWeather {
+			continue
 		}
+		usable++
+		// A day that reached full gained all it could take, not all the sun
+		// could give, so it would drag the line flat.
+		if d.Full {
+			full++
+			continue
+		}
+		pts = append(pts, [2]float64{d.UsableKWh, SoC(float64(d.NextLowMV)) - SoC(float64(d.MorningLowMV))})
+		lo, hi = math.Min(lo, d.UsableKWh), math.Max(hi, d.UsableKWh)
 	}
 	if len(pts) < minFitDays {
+		if usable >= minFitDays && full > 0 {
+			return nil, ReasonKeptFull
+		}
 		return nil, ReasonFewDays
 	}
 	if hi-lo < minFitSpreadKWh {
@@ -496,13 +647,42 @@ func fit(days []Day) (*Fit, string) {
 		ics = append(ics, p[1]-m*p[0])
 	}
 	ic := median(ics)
+	if -ic/m > maxBreakEvenKWh {
+		return nil, ReasonNoFollow
+	}
 	for _, p := range pts {
 		res = append(res, math.Abs(p[1]-(ic+m*p[0])))
 	}
 	return &Fit{
-		SlopeMVPerKWh: m, InterceptMV: ic, BreakEvenKWh: -ic / m,
-		SpreadMV: math.Max(minSpreadMV, median(res)), Days: len(pts),
+		SlopePctPerKWh: m, InterceptPct: ic, BreakEvenKWh: -ic / m,
+		SpreadPct:   math.Max(minSpreadPct, median(res)),
+		SlopeSpread: (quantile(slopes, 0.75) - quantile(slopes, 0.25)) / 2,
+		Days:        len(pts),
+		MeanKWh:     meanX(pts),
 	}, ""
+}
+
+func meanX(pts [][2]float64) float64 {
+	var s float64
+	for _, p := range pts {
+		s += p[0]
+	}
+	return s / float64(len(pts))
+}
+
+// quantile is the q-th quantile of v, interpolated.
+func quantile(v []float64, q float64) float64 {
+	if len(v) == 0 {
+		return 0
+	}
+	s := append([]float64(nil), v...)
+	sort.Float64s(s)
+	pos := q * float64(len(s)-1)
+	i := int(pos)
+	if i+1 >= len(s) {
+		return s[len(s)-1]
+	}
+	return s[i] + (pos-float64(i))*(s[i+1]-s[i])
 }
 
 func median(v []float64) float64 {
@@ -547,24 +727,27 @@ func forecast(r *Result, s []alert.Sample, in Input) {
 	r.StartAt, r.StartMV = start, mv
 
 	days := sun.Days(start.Add(-time.Minute), start.Add(time.Duration(ForecastDays+2)*24*time.Hour), in.Lat, in.Lon)
-	mid := mv
+	top := SoC(float64(r.CeilingMV))
+	pct, prevMV, cum := SoC(mv), mv, 0.0
 	for i := 0; i+1 < len(days) && len(r.Forecast) < ForecastDays; i++ {
 		d := Day{Rise: days[i].Rise, Set: days[i].Set, NextRise: days[i+1].Rise}
 		w := dayWeather(in.Weather, d, r.cold)
 		if !w.ok {
 			break
 		}
-		sunKWh := w.sunKWh
 		net := r.Fit.NetFor(w.usableKWh)
-		mid = math.Min(float64(alert.FullMV), mid+net)
-		k := float64(len(r.Forecast) + 1)
-		spread := r.Fit.SpreadMV * math.Sqrt(k)
-		r.Forecast = append(r.Forecast, ForecastDay{
-			Rise: d.Rise, Morning: d.NextRise, SunKWh: sunKWh, NetMV: net, MidMV: mid,
+		pct = math.Max(0, math.Min(top, pct+net))
+		cum += w.usableKWh
+		sp := r.Fit.spread(float64(len(r.Forecast)+1), cum)
+		lo, hi := math.Max(0, pct-sp), math.Min(top, pct+sp)
+		f := ForecastDay{
+			Rise: d.Rise, Morning: d.NextRise, SunKWh: w.sunKWh, NetPct: net,
 			UsableKWh: w.usableKWh, FrozenHours: w.frozen,
-			LowMV:  math.Min(float64(alert.FullMV), mid-spread),
-			HighMV: math.Min(float64(alert.FullMV), mid+spread),
-		})
+			MidPct: pct, LowPct: lo, HighPct: hi,
+			MidMV: VoltsFor(pct), LowMV: VoltsFor(lo), HighMV: VoltsFor(hi),
+		}
+		f.NetMV, prevMV = f.MidMV-prevMV, f.MidMV
+		r.Forecast = append(r.Forecast, f)
 	}
 	for _, lv := range []struct {
 		name string
@@ -594,11 +777,13 @@ type ProjPoint struct {
 // day/night shape a solar battery really has. Nil without a fit, or when
 // the latest reading is too old to start from.
 func (r Result) Project(hours []weather.Hour, until time.Time) []ProjPoint {
-	if r.Fit == nil || r.Mains || r.LatestAt.IsZero() || r.age > maxStartAge {
+	if r.Fit == nil || r.Unmodelled() || r.LatestAt.IsZero() || r.age > maxStartAge {
 		return nil
 	}
 	start, v := r.LatestAt, float64(r.LatestMV)
 	out := []ProjPoint{{At: start, MidMV: v, LowMV: v, HighMV: v}}
+	top := SoC(float64(r.CeilingMV))
+	pct, cum := SoC(v), 0.0
 	last := start
 	for _, h := range hours {
 		if !h.At.After(start) || h.At.After(until) {
@@ -610,16 +795,16 @@ func (r Result) Project(hours []weather.Hour, until time.Time) []ProjPoint {
 		}
 		frac := h.At.Sub(last).Hours()
 		last = h.At
-		gain := r.Fit.SlopeMVPerKWh * h.SunWm2 / 1000 * frac
+		usable := h.SunWm2 / 1000 * frac
 		if r.cold.frozen(h) {
-			gain = 0 // the charger won't charge a frozen cell
+			usable = 0 // the charger won't charge a frozen cell
 		}
-		v += r.Fit.InterceptMV/24*frac + gain
-		v = math.Min(float64(alert.FullMV), v)
-		spread := r.Fit.SpreadMV * math.Sqrt(h.At.Sub(start).Hours()/24)
-		out = append(out, ProjPoint{At: h.At, MidMV: v,
-			LowMV:  v - spread,
-			HighMV: math.Min(float64(alert.FullMV), v+spread)})
+		cum += usable
+		pct = math.Max(0, math.Min(top, pct+r.Fit.InterceptPct/24*frac+r.Fit.SlopePctPerKWh*usable))
+		sp := r.Fit.spread(h.At.Sub(start).Hours()/24, cum)
+		out = append(out, ProjPoint{At: h.At, MidMV: VoltsFor(pct),
+			LowMV:  VoltsFor(math.Max(0, pct-sp)),
+			HighMV: VoltsFor(math.Min(top, pct+sp))})
 	}
 	if len(out) < 2 {
 		return nil

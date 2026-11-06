@@ -63,7 +63,22 @@ type analysisView struct {
 	// Frozen is set when some sunny hours were or will be too cold to
 	// charge in, and ExpTemp when the expected temperature ahead is drawn.
 	Frozen, ExpTemp bool
+	// Outlook is the 3-month outlook, or OutlookNote why there isn't one.
+	Outlook     *outlookView
+	OutlookNote string
 }
+
+type outlookView struct {
+	Lines      []string
+	Confidence string
+	Chart      template.HTML
+	Years      int
+	Runs       int
+}
+
+// outlookWait is how long a page waits for past years' weather. The fetch
+// carries on after, so the next view has it.
+const outlookWait = 6 * time.Second
 
 // fitWindow is how much history the break-even always learns from, whatever
 // range is shown: the longest range, so every view forecasts from as much
@@ -227,7 +242,7 @@ func (s *Server) analysis(ctx context.Context, view store.WatchView, days int, f
 		Lat: lat, Lon: lon, Weather: hours, Levels: levels, Loc: loc, FitFrom: fitFrom, Temps: temps}
 	res := batteryanalysis.Analyse(in)
 	av.Verdict = res.Verdict(loc)
-	av.Mains = res.Mains
+	av.Mains = res.Unmodelled()
 	av.Figures = figures(res, now, loc, lat, lon, av.HasPosition)
 	if av.HasPosition {
 		av.Facts = res.Facts(now, loc, lat, lon)
@@ -242,7 +257,7 @@ func (s *Server) analysis(ctx context.Context, view store.WatchView, days int, f
 	}
 	ch := chartInput{Samples: within(samples, from, now), Temps: shownTemps, Hours: hours, Spans: res.Spans,
 		From: from, To: now, Levels: levels, Loc: loc}
-	av.CanForecast = av.Weather && !res.Mains
+	av.CanForecast = av.Weather && !res.Unmodelled()
 	if av.CanForecast && forecast {
 		av.ShowForecast = true
 		ch.End = now.Add(forecastAhead)
@@ -274,7 +289,52 @@ func (s *Server) analysis(ctx context.Context, view store.WatchView, days int, f
 		av.Forecast = forecastChart(res.Forecast, loc)
 		av.ForecastTxt = res.ForecastText(loc)
 	}
+	switch {
+	case !av.CanForecast:
+	case res.Fit == nil || s.Climate == nil:
+		av.OutlookNote = res.NoForecastReason()
+	default:
+		years, ready := s.pastYears(lat, lon, now)
+		switch {
+		case !ready:
+			av.OutlookNote = "Working out the 3-month outlook from past winters' weather. Refresh the page in a minute."
+		case len(years) == 0:
+			av.OutlookNote = "Past weather is unavailable right now, so there's no 3-month outlook. Try again later."
+		default:
+			if o := res.Outlook(hours, years, levels, loc); o != nil {
+				ov := &outlookView{Confidence: o.Confidence(), Chart: outlookChart(o, levels, loc), Years: o.Years, Runs: o.Runs}
+				for _, l := range o.Levels {
+					ov.Lines = append(ov.Lines, l.Text(o.Runs, loc))
+				}
+				av.Outlook = ov
+			} else {
+				av.OutlookNote = res.NoForecastReason()
+			}
+		}
+	}
 	return av, nil
+}
+
+// pastYears fetches past years' weather for the outlook, waiting at most
+// outlookWait. ready is false when it's still being fetched.
+func (s *Server) pastYears(lat, lon float64, now time.Time) (years []weather.PastYear, ready bool) {
+	type result struct{ years []weather.PastYear }
+	done := make(chan result, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		y, err := s.Climate.Years(ctx, lat, lon, now, now.Add((batteryanalysis.OutlookDays+2)*24*time.Hour))
+		if err != nil {
+			s.Log.Warn("battery outlook: past weather unavailable", "err", err)
+		}
+		done <- result{y}
+	}()
+	select {
+	case r := <-done:
+		return r.years, true
+	case <-time.After(outlookWait):
+		return nil, false
+	}
 }
 
 func within(s []alert.Sample, from, to time.Time) []alert.Sample {

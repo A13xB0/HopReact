@@ -9,6 +9,7 @@ import (
 
 	"hopreact/internal/alert"
 	"hopreact/internal/batteryanalysis"
+	"hopreact/internal/batteryview"
 	"hopreact/internal/corescope"
 	"hopreact/internal/sun"
 	"hopreact/internal/weather"
@@ -409,6 +410,68 @@ func forecastChart(days []batteryanalysis.ForecastDay, loc *time.Location) templ
 		b.text(bx+w/2, bottom+27, "ac-t ac-s ac-sun-t", "middle", fmt.Sprintf("%.1f", d.SunKWh))
 	}
 	b.text(left-5, bottom+27, "ac-t ac-s ac-sun-t", "end", "sun")
+	b.WriteString(`</svg>`)
+	return template.HTML(b.String())
+}
+
+// outlookChart draws the 3-month outlook: the likely range of each day's
+// dawn low across the runs, the middle run, and the levels.
+func outlookChart(o *batteryanalysis.Outlook, lv alert.BatteryLevels, loc *time.Location) template.HTML {
+	const W, H, left, right, top, bottom = 960.0, 220.0, 52.0, 946.0, 12.0, 196.0
+	if len(o.Band) == 0 {
+		return ""
+	}
+	t0, t1 := o.Band[0].Day, o.Band[len(o.Band)-1].Day
+	if !t1.After(t0) {
+		return ""
+	}
+	x := func(t time.Time) float64 { return left + float64(t.Sub(t0))/float64(t1.Sub(t0))*(right-left) }
+	lo, hi := 3200.0, float64(o.StartMV)+50
+	for _, d := range o.Band {
+		hi = math.Max(hi, d.HighMV+30)
+	}
+	hi = math.Min(math.Ceil(hi/100)*100, 4300)
+	y := func(mv float64) float64 { return top + (hi-math.Max(lo, math.Min(hi, mv)))/(hi-lo)*(bottom-top) }
+
+	var b svgBuf
+	b.f(`<svg class="ac ol" viewBox="0 0 %.0f %.0f" role="img" aria-label="Likely battery voltage at dawn each day for the next 3 months">`, W, H)
+	b.f(`<rect x="%.0f" y="%.0f" width="%.0f" height="%.0f" class="ac-plain"/>`, left, top, right-left, bottom-top)
+	for mv := math.Ceil(lo/200) * 200; mv <= hi; mv += 200 {
+		b.f(`<line x1="%.0f" x2="%.0f" y1="%.1f" y2="%.1f" class="ac-grid"/>`, left, right, y(mv), y(mv))
+		b.text(left-6, y(mv)+4, "ac-t", "end", fmt.Sprintf("%.1f", mv/1000))
+	}
+	// Month starts.
+	l0 := t0.In(loc)
+	for m := time.Date(l0.Year(), l0.Month()+1, 1, 0, 0, 0, 0, loc); m.Before(t1); m = m.AddDate(0, 1, 0) {
+		xm := x(m)
+		b.f(`<line x1="%.1f" x2="%.1f" y1="%.0f" y2="%.0f" class="ac-day"/>`, xm, xm, top, bottom)
+		b.text(xm+4, H-6, "ac-t", "start", m.Format("Jan"))
+	}
+	b.text(left+2, H-6, "ac-t", "start", t0.In(loc).Format("2 Jan"))
+	for _, l := range []struct {
+		mv          int
+		class, name string
+	}{{lv.LowMV, "ac-low", "low"}, {lv.CriticalMV, "ac-crit", "critical"}, {batteryview.ShutOffMV, "ac-shut", "shuts off"}} {
+		if l.mv <= 0 || float64(l.mv) < lo || float64(l.mv) > hi {
+			continue
+		}
+		b.f(`<line x1="%.0f" x2="%.0f" y1="%.1f" y2="%.1f" class="%s"/>`, left, right, y(float64(l.mv)), y(float64(l.mv)), l.class)
+	}
+	// The likely range, then the middle run.
+	var band []string
+	for _, d := range o.Band {
+		band = append(band, fmt.Sprintf("%.1f,%.1f", x(d.Day), y(d.HighMV)))
+	}
+	for i := len(o.Band) - 1; i >= 0; i-- {
+		band = append(band, fmt.Sprintf("%.1f,%.1f", x(o.Band[i].Day), y(o.Band[i].LowMV)))
+	}
+	b.f(`<polygon points="%s" class="ol-band"/>`, strings.Join(band, " "))
+	var mid []string
+	for _, d := range o.Band {
+		mid = append(mid, fmt.Sprintf("%.1f,%.1f", x(d.Day), y(d.MidMV)))
+	}
+	b.f(`<polyline points="%s" class="ol-mid"/>`, strings.Join(mid, " "))
+	b.text(right-4, y(float64(batteryview.ShutOffMV))-4, "ac-t ac-s", "end", "shuts off 3.30 V")
 	b.WriteString(`</svg>`)
 	return template.HTML(b.String())
 }
