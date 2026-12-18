@@ -203,5 +203,5 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	if !regexp.MustCompile(`^(a_)?[0-9a-f]{32}$`).MatchString(avatar) {
 		avatar = ""
 	}
-	s.finishSignIn(w, r, p.DiscordID, name, avatar)
+	s.finishSignIn(w, r, p.DiscordID, name, avatar, true)
 }

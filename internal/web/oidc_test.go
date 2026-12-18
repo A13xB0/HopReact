@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"hopreact/internal/config"
 	"hopreact/internal/discord"
 )
 
@@ -42,12 +43,19 @@ func fakeIssuer(t *testing.T, person map[string]any, codes map[string]string) *h
 }
 
 func oidcServer(t *testing.T, person map[string]any) (*Server, http.Handler, map[string]string, string) {
+	return oidcServerMember(t, person, true)
+}
+
+func oidcServerMember(t *testing.T, person map[string]any, inServer bool) (*Server, http.Handler, map[string]string, string) {
 	srv, _, _ := newServer(t)
 	codes := map[string]string{}
 	iss := fakeIssuer(t, person, codes)
 	srv.oidc = &oidcClient{issuer: iss.URL, clientID: "alerts", clientSecret: "shh", redirectURI: "http://localhost:8080/auth/oidc/callback", http: iss.Client()}
 	// The bot's membership check answers "in the server".
 	srv.Discord = discord.New("c", "s", "b", "g", "", &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+		if !inServer {
+			return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader(`{"message":"Unknown Member","code":10007}`)), Header: http.Header{}}, nil
+		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"user":{"id":"x"}}`)), Header: http.Header{}}, nil
 	})})
 	return srv, srv.Routes(), codes, iss.URL
@@ -112,5 +120,52 @@ func TestOIDCRoutesAreOffWithoutConfig(t *testing.T) {
 	h.ServeHTTP(w, httptest.NewRequest("GET", "/auth/oidc/login", nil))
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("/auth/oidc/login without oidc = %d", w.Code)
+	}
+}
+
+const rejoin = "https://login.example/auth/discord?link=1&alerts=1"
+
+func TestOIDCOnlyHidesDiscordAndSendsOutsidersToRejoin(t *testing.T) {
+	srv, _, codes, iss := oidcServerMember(t, map[string]any{"sub": "SM-GGGGGGGGGG", "name": "New", "discord_id": "223456789012345678"}, false)
+	srv.Cfg.OIDC = config.OIDCConfig{Issuer: iss, ClientID: "alerts", ClientSecret: "shh", Name: "ScotMesh", Only: true, RejoinURL: rejoin}
+	h := srv.Routes()
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+	if body := w.Body.String(); strings.Contains(body, "Sign in with Discord") || !strings.Contains(body, "Sign in with ScotMesh") {
+		t.Fatal("the landing page should offer only ScotMesh sign-in")
+	}
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/auth/login", nil))
+	if !strings.HasPrefix(w.Header().Get("Location"), iss+"/auth?") {
+		t.Fatalf("/auth/login went to %q, want the provider", w.Header().Get("Location"))
+	}
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/auth/callback?code=x&state=y", nil))
+	if w.Header().Get("Location") != "/" {
+		t.Fatalf("the Discord callback should be off, got %d %q", w.Code, w.Header().Get("Location"))
+	}
+	// Not in the server: signed in, then sent to link Discord with the join permission.
+	w = oidcRoundTrip(t, h, codes, iss, false)
+	if w.Header().Get("Location") != rejoin {
+		t.Fatalf("outsider went to %q, want the rejoin page", w.Header().Get("Location"))
+	}
+	signedIn := false
+	for _, c := range w.Result().Cookies() {
+		if c.Name == srv.sessionCookieName() && c.Value != "" {
+			signedIn = true
+		}
+	}
+	if !signedIn {
+		t.Fatal("the outsider should still be signed in")
+	}
+}
+
+func TestOIDCOnlyNeedsRejoinURL(t *testing.T) {
+	c := config.Default()
+	c.Site.BaseURL = "https://alerts.example"
+	c.OIDC = config.OIDCConfig{Issuer: "https://login.example", ClientID: "a", ClientSecret: "b", Only: true}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "rejoin_url") {
+		t.Fatalf("Validate = %v, want a rejoin_url error", err)
 	}
 }

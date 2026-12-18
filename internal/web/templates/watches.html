@@ -4,7 +4,7 @@
   <strong>Your alerts can't be delivered.</strong>
   {{if .User.DMFailedReason}}{{.User.DMFailedReason}}{{end}}
   <div class="row" style="margin-top:.5rem">
-    <a class="btn" href="/auth/login">Rejoin the Discord server</a>
+    <a class="btn" href="{{if .Cfg.OIDC.RejoinURL}}{{.Cfg.OIDC.RejoinURL}}{{else}}/auth/login{{end}}">Rejoin the Discord server</a>
     <form method="post" action="/account/test-dm" style="margin:0">
       <input type="hidden" name="csrf_token" value="{{.CSRF}}">
       <button class="secondary" type="submit">Send a test DM</button>

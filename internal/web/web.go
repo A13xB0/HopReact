@@ -571,6 +571,10 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------- auth ---
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if s.oidcOnly() {
+		s.handleOIDCLogin(w, r)
+		return
+	}
 	if !s.Cfg.DiscordConfigured() {
 		http.Error(w, "Discord sign-in is not configured on this instance", http.StatusServiceUnavailable)
 		return
@@ -589,6 +593,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
+	if s.oidcOnly() {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
 	stateCookie, err := r.Cookie(oauthStateCookie)
 	if err != nil || stateCookie.Value == "" ||
 		subtle.ConstantTimeCompare([]byte(stateCookie.Value), []byte(r.URL.Query().Get("state"))) != 1 {
@@ -610,12 +618,15 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.finishSignIn(w, r, du.ID, du.DisplayName(), du.Avatar)
+	s.finishSignIn(w, r, du.ID, du.DisplayName(), du.Avatar, false)
 }
+
+// oidcOnly reports whether the OIDC provider is the only way in.
+func (s *Server) oidcOnly() bool { return s.oidc != nil && s.Cfg.OIDC.Only }
 
 // finishSignIn records the user, checks the bot can reach them, and starts
 // the session. Shared by Discord and OIDC sign-in.
-func (s *Server) finishSignIn(w http.ResponseWriter, r *http.Request, discordID, name, avatar string) {
+func (s *Server) finishSignIn(w http.ResponseWriter, r *http.Request, discordID, name, avatar string, viaOIDC bool) {
 	user, err := s.Store.UpsertUser(r.Context(), discordID, name, avatar)
 	if err != nil {
 		s.Log.Error("upserting user", "err", err)
@@ -626,7 +637,9 @@ func (s *Server) finishSignIn(w http.ResponseWriter, r *http.Request, discordID,
 	// Whether we can actually reach them is a separate question from whether
 	// they signed in, and worth answering now rather than at the moment
 	// their repeater dies.
+	inServer := true
 	if ok, err := s.Discord.CheckMembership(r.Context(), discordID); err == nil {
+		inServer = ok
 		reason := ""
 		if !ok {
 			reason = "You are not in the HopReact Discord server, so the bot cannot DM you."
@@ -656,6 +669,13 @@ func (s *Server) finishSignIn(w http.ResponseWriter, r *http.Request, discordID,
 		HttpOnly: true, Secure: s.secure, SameSite: http.SameSiteLaxMode,
 		Expires: expires,
 	})
+	// Signed in through the provider but not in the server: Discord sign-in
+	// would have added them, so send them to link Discord again with that
+	// permission. They come back to /watches from there.
+	if viaOIDC && !inServer && s.Cfg.OIDC.RejoinURL != "" {
+		http.Redirect(w, r, s.Cfg.OIDC.RejoinURL, http.StatusSeeOther)
+		return
+	}
 	http.Redirect(w, r, "/watches", http.StatusSeeOther)
 }
 

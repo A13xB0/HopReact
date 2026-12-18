@@ -209,6 +209,16 @@ type OIDCConfig struct {
 	ClientSecret string `yaml:"client_secret"`
 	// Name is shown on the button: "Sign in with <name>".
 	Name string `yaml:"name"`
+	// Only makes the provider the one way in: the Discord button goes and
+	// /auth/login goes to the provider. The bot from the discord: block
+	// still sends the DMs, so people must still end up in its server: see
+	// RejoinURL.
+	Only bool `yaml:"only"`
+	// RejoinURL is the provider's page that links Discord again with the
+	// guilds.join permission, so this app's bot can add the person to the
+	// server. Someone signing in through the provider who is not in the
+	// server is sent there, and the "Rejoin" button points there.
+	RejoinURL string `yaml:"rejoin_url"`
 }
 
 // OIDCConfigured reports whether sign-in goes through the OIDC provider.
@@ -449,6 +459,12 @@ func (c Config) Validate() error {
 		}
 		if c.OIDC.ClientID == "" || c.OIDC.ClientSecret == "" {
 			return fmt.Errorf("oidc needs client_id and client_secret")
+		}
+		if c.OIDC.RejoinURL != "" && !strings.HasPrefix(c.OIDC.RejoinURL, "https://") {
+			return fmt.Errorf("oidc.rejoin_url must be an https URL")
+		}
+		if c.OIDC.Only && c.OIDC.RejoinURL == "" {
+			return fmt.Errorf("oidc.only needs oidc.rejoin_url, or nobody could get back into the Discord server")
 		}
 	}
 	if strings.TrimSpace(c.HTTP.Listen) == "" {
