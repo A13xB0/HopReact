@@ -138,6 +138,16 @@ credentials the service still starts and polls — you just can't sign in or
 receive alerts, which is a deliberately useful state for looking around
 first.
 
+### Signing in through your own login service
+
+If your network already has one login across its sites, HopReact can use it:
+fill in the `oidc:` block in `config.yaml` with any OpenID Connect provider.
+It adds a "Sign in with <name>" button beside Discord, or with `only: true`
+replaces it. Alerts still go out as Discord DMs, so the provider has to give
+HopReact each person's Discord user ID (a `discord_id` claim on the
+`discord` scope). Without an `oidc:` block nothing changes: Discord sign-in
+works on its own, as above.
+
 ## What it does about noise
 
 An alerting tool that cries wolf gets muted, and a muted tool is worthless.

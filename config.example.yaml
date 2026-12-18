@@ -47,6 +47,26 @@ discord:
   # blast-radius breaker tripping. Left empty, those only go to the log.
   operator_user_id: ""
 
+# Optional: sign in through your network's own OpenID Connect login service,
+# instead of (or beside) "Sign in with Discord". Leave issuer empty to keep
+# plain Discord sign-in. The provider must support the authorization code
+# flow with PKCE, and return the person's Discord user ID as a discord_id
+# claim when asked for the "discord" scope: users are still keyed by it, and
+# the bot above still sends the DMs. Register this redirect URI with it:
+#   <your base URL>/auth/oidc/callback
+oidc:
+  issuer: ""            # e.g. https://login.example.net
+  client_id: ""
+  client_secret: ""
+  name: ""              # the button says "Sign in with <name>"
+  # true: the provider is the only way in, and the Discord button goes.
+  only: false
+  # Needed with only: true. A page on your provider that links Discord again
+  # with the guilds.join permission, so the bot can add the person to its
+  # server (without that, Discord won't let the bot DM them). People who sign
+  # in but aren't in the server are sent here, and so is the "Rejoin" button.
+  rejoin_url: ""
+
 poll:
   # How often to poll CoreScope. Two cheap GETs, so this is mostly about
   # how quickly an outage is noticed — with a one-hour minimum threshold
