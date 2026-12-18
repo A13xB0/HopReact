@@ -5,10 +5,11 @@
   many hours of silence means trouble, and the bot will send you a Discord DM
   when one stops being seen.</p>
   <p class="small">It watches the same public CoreScope data the coverage map
-  uses.{{if .Cfg.OIDC.Issuer}} Sign in with your {{or .Cfg.OIDC.Name "network"}} account, with Discord linked:
-  alerts arrive as Discord messages.{{else}} There is no email address and no password involved. Signing in with
-  Discord is the whole account.{{end}}</p>
-  <p><a class="btn" href="/auth/login">{{if .Cfg.OIDC.Issuer}}Sign in with {{or .Cfg.OIDC.Name "your account"}}{{else}}Sign in with Discord{{end}}</a></p>
+  uses. There is no email address and no password involved. Signing in with
+  Discord is the whole account.{{if .Cfg.OIDC.Issuer}} Have a {{or .Cfg.OIDC.Name "network"}} account with Discord
+  linked? You can use that instead.{{end}}</p>
+  <p class="row"><a class="btn" href="/auth/login">Sign in with Discord</a>{{if .Cfg.OIDC.Issuer}}
+  <a class="btn secondary" href="/auth/oidc/login">Sign in with {{or .Cfg.OIDC.Name "your account"}}</a>{{end}}</p>
 </div>
 <div class="card">
   <h3 style="margin-top:0">How the alerts behave</h3>

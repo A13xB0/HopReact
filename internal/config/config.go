@@ -197,8 +197,8 @@ type DiscordConfig struct {
 	OperatorUserID string `yaml:"operator_user_id"`
 }
 
-// OIDCConfig signs people in through an OpenID Connect provider instead of
-// straight through Discord, for a network with one login across its sites.
+// OIDCConfig adds a second way to sign in, beside Discord: an OpenID
+// Connect provider, for a network with one login across its sites.
 // The provider must return the person's Discord account id as the
 // discord_id claim (scope "discord"): HopReact still keys users by it, and
 // the bot from the discord: block still sends the DMs.
@@ -209,9 +209,6 @@ type OIDCConfig struct {
 	ClientSecret string `yaml:"client_secret"`
 	// Name is shown on the button: "Sign in with <name>".
 	Name string `yaml:"name"`
-	// RelinkURL is where someone whose DMs can't be delivered goes to
-	// link Discord again (and be added back to the server). Optional.
-	RelinkURL string `yaml:"relink_url"`
 }
 
 // OIDCConfigured reports whether sign-in goes through the OIDC provider.
@@ -452,9 +449,6 @@ func (c Config) Validate() error {
 		}
 		if c.OIDC.ClientID == "" || c.OIDC.ClientSecret == "" {
 			return fmt.Errorf("oidc needs client_id and client_secret")
-		}
-		if c.OIDC.RelinkURL != "" && !strings.HasPrefix(c.OIDC.RelinkURL, "https://") {
-			return fmt.Errorf("oidc.relink_url must be an https URL")
 		}
 	}
 	if strings.TrimSpace(c.HTTP.Listen) == "" {

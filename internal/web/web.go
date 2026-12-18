@@ -124,7 +124,7 @@ func New(st *store.Store, dc *discord.Client, cfg config.Config, log *slog.Logge
 	}
 	if cfg.OIDCConfigured() {
 		srv.oidc = &oidcClient{issuer: cfg.OIDC.Issuer, clientID: cfg.OIDC.ClientID, clientSecret: cfg.OIDC.ClientSecret,
-			redirectURI: cfg.Site.BaseURL + "/auth/callback", http: &http.Client{Timeout: 15 * time.Second}}
+			redirectURI: cfg.Site.BaseURL + "/auth/oidc/callback", http: &http.Client{Timeout: 15 * time.Second}}
 	}
 	return srv, nil
 }
@@ -149,6 +149,9 @@ func (s *Server) Routes() http.Handler {
 
 	mux.HandleFunc("GET /auth/login", s.handleLogin)
 	mux.HandleFunc("GET /auth/callback", s.handleCallback)
+	// Optional second way in: the network's own accounts (oidc: block)
+	mux.HandleFunc("GET /auth/oidc/login", s.handleOIDCLogin)
+	mux.HandleFunc("GET /auth/oidc/callback", s.handleOIDCCallback)
 	mux.HandleFunc("POST /auth/logout", s.handleLogout)
 
 	mux.HandleFunc("GET /watches", s.handleWatches)
@@ -568,10 +571,6 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------- auth ---
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	if s.oidc != nil {
-		s.handleOIDCLogin(w, r)
-		return
-	}
 	if !s.Cfg.DiscordConfigured() {
 		http.Error(w, "Discord sign-in is not configured on this instance", http.StatusServiceUnavailable)
 		return
@@ -590,10 +589,6 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
-	if s.oidc != nil {
-		s.handleOIDCCallback(w, r)
-		return
-	}
 	stateCookie, err := r.Cookie(oauthStateCookie)
 	if err != nil || stateCookie.Value == "" ||
 		subtle.ConstantTimeCompare([]byte(stateCookie.Value), []byte(r.URL.Query().Get("state"))) != 1 {

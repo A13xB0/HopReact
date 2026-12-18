@@ -310,7 +310,8 @@ tr:last-child td{border-bottom:0}
         <button class="secondary" type="submit">Sign out</button>
       </form>
     {{else}}
-      <a class="btn" href="/auth/login">{{if .Cfg.OIDC.Issuer}}Sign in with {{or .Cfg.OIDC.Name "your account"}}{{else}}Sign in with Discord{{end}}</a>
+      <a class="btn" href="/auth/login">Sign in with Discord</a>{{if .Cfg.OIDC.Issuer}}
+      <a class="btn secondary" href="/auth/oidc/login">{{or .Cfg.OIDC.Name "Account"}}</a>{{end}}
     {{end}}
   </div>
 </header>
@@ -322,6 +323,6 @@ tr:last-child td{border-bottom:0}
   {{.Cfg.Site.Name}} {{.Version}} ·
   <a href="https://github.com/A13xB0/HopReact">source</a>
   {{if .Cfg.Site.PrivacyPolicyURL}} · <a href="{{.Cfg.Site.PrivacyPolicyURL}}">privacy policy</a>{{end}}
-  <br>{{if .Cfg.OIDC.Issuer}}HopReact keeps only your Discord account id and display name.{{else}}No email address, no password. HopReact only ever knows your Discord account.{{end}}
+  <br>No email address, no password. HopReact only ever knows your Discord account.
 </footer>
 </body></html>{{end}}

@@ -137,6 +137,10 @@ func (o *oidcClient) exchange(ctx context.Context, code, verifier string) (oidcP
 }
 
 func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
+	if s.oidc == nil {
+		http.NotFound(w, r)
+		return
+	}
 	state, err1 := randomToken()
 	verifier, err2 := randomToken()
 	if err1 != nil || err2 != nil {
@@ -158,6 +162,10 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
+	if s.oidc == nil {
+		http.NotFound(w, r)
+		return
+	}
 	stateCookie, err := r.Cookie(oauthStateCookie)
 	verifier, verr := r.Cookie(oidcVerifierCookie)
 	for _, n := range []string{oauthStateCookie, oidcVerifierCookie} {

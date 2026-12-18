@@ -45,7 +45,7 @@ func oidcServer(t *testing.T, person map[string]any) (*Server, http.Handler, map
 	srv, _, _ := newServer(t)
 	codes := map[string]string{}
 	iss := fakeIssuer(t, person, codes)
-	srv.oidc = &oidcClient{issuer: iss.URL, clientID: "alerts", clientSecret: "shh", redirectURI: "http://localhost:8080/auth/callback", http: iss.Client()}
+	srv.oidc = &oidcClient{issuer: iss.URL, clientID: "alerts", clientSecret: "shh", redirectURI: "http://localhost:8080/auth/oidc/callback", http: iss.Client()}
 	// The bot's membership check answers "in the server".
 	srv.Discord = discord.New("c", "s", "b", "g", "", &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"user":{"id":"x"}}`)), Header: http.Header{}}, nil
@@ -56,13 +56,13 @@ func oidcServer(t *testing.T, person map[string]any) (*Server, http.Handler, map
 func oidcRoundTrip(t *testing.T, h http.Handler, codes map[string]string, iss string, mangle bool) *httptest.ResponseRecorder {
 	t.Helper()
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest("GET", "/auth/login", nil))
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/auth/oidc/login", nil))
 	loc, _ := url.Parse(w.Header().Get("Location"))
 	if w.Code != http.StatusSeeOther || !strings.HasPrefix(loc.String(), iss+"/auth?") || loc.Query().Get("code_challenge_method") != "S256" || !strings.Contains(loc.Query().Get("scope"), "discord") {
 		t.Fatalf("login went to %q", loc)
 	}
 	codes["good"] = loc.Query().Get("code_challenge")
-	req := httptest.NewRequest("GET", "/auth/callback?code=good&state="+url.QueryEscape(loc.Query().Get("state")), nil)
+	req := httptest.NewRequest("GET", "/auth/oidc/callback?code=good&state="+url.QueryEscape(loc.Query().Get("state")), nil)
 	for _, c := range w.Result().Cookies() {
 		if mangle && c.Name == oauthStateCookie {
 			c.Value = "someone-elses"
@@ -94,5 +94,23 @@ func TestOIDCSignInNeedsDiscordAndMatchingState(t *testing.T) {
 	_, h, codes, iss = oidcServer(t, map[string]any{"sub": "SM-CCCCCCCCCC", "discord_id": "123456789012345678"})
 	if w := oidcRoundTrip(t, h, codes, iss, true); w.Code != http.StatusBadRequest {
 		t.Fatalf("foreign state = %d", w.Code)
+	}
+}
+
+func TestDiscordSignInStillWorksBesideOIDC(t *testing.T) {
+	_, h, _, _ := oidcServer(t, map[string]any{})
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/auth/login", nil))
+	if loc := w.Header().Get("Location"); w.Code != http.StatusSeeOther || !strings.HasPrefix(loc, "https://discord.com/oauth2/authorize?") {
+		t.Fatalf("/auth/login = %d %s, want Discord", w.Code, loc)
+	}
+}
+
+func TestOIDCRoutesAreOffWithoutConfig(t *testing.T) {
+	_, _, h := newServer(t)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/auth/oidc/login", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("/auth/oidc/login without oidc = %d", w.Code)
 	}
 }
