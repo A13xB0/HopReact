@@ -78,6 +78,8 @@ type Server struct {
 	// would render the dashboard's content. Pairing each page with the
 	// layout on its own keeps the names from colliding.
 	pages map[string]*template.Template
+	// oidc is set when sign-in goes through an OpenID Connect provider.
+	oidc *oidcClient
 	// secure mirrors whether base_url is https, which decides the cookie's
 	// Secure flag. Local development over plain HTTP would otherwise never
 	// receive a session cookie at all.
@@ -116,10 +118,15 @@ func New(st *store.Store, dc *discord.Client, cfg config.Config, log *slog.Logge
 		}
 		pages[page] = t
 	}
-	return &Server{
+	srv := &Server{
 		Store: st, Discord: dc, Cfg: cfg, Log: log, pages: pages,
 		secure: strings.HasPrefix(cfg.Site.BaseURL, "https://"),
-	}, nil
+	}
+	if cfg.OIDCConfigured() {
+		srv.oidc = &oidcClient{issuer: cfg.OIDC.Issuer, clientID: cfg.OIDC.ClientID, clientSecret: cfg.OIDC.ClientSecret,
+			redirectURI: cfg.Site.BaseURL + "/auth/callback", http: &http.Client{Timeout: 15 * time.Second}}
+	}
+	return srv, nil
 }
 
 func (s *Server) sessionCookieName() string {
@@ -561,6 +568,10 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------- auth ---
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if s.oidc != nil {
+		s.handleOIDCLogin(w, r)
+		return
+	}
 	if !s.Cfg.DiscordConfigured() {
 		http.Error(w, "Discord sign-in is not configured on this instance", http.StatusServiceUnavailable)
 		return
@@ -579,6 +590,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
+	if s.oidc != nil {
+		s.handleOIDCCallback(w, r)
+		return
+	}
 	stateCookie, err := r.Cookie(oauthStateCookie)
 	if err != nil || stateCookie.Value == "" ||
 		subtle.ConstantTimeCompare([]byte(stateCookie.Value), []byte(r.URL.Query().Get("state"))) != 1 {
@@ -600,7 +615,13 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := s.Store.UpsertUser(r.Context(), du.ID, du.DisplayName(), du.Avatar)
+	s.finishSignIn(w, r, du.ID, du.DisplayName(), du.Avatar)
+}
+
+// finishSignIn records the user, checks the bot can reach them, and starts
+// the session. Shared by Discord and OIDC sign-in.
+func (s *Server) finishSignIn(w http.ResponseWriter, r *http.Request, discordID, name, avatar string) {
+	user, err := s.Store.UpsertUser(r.Context(), discordID, name, avatar)
 	if err != nil {
 		s.Log.Error("upserting user", "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -610,7 +631,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	// Whether we can actually reach them is a separate question from whether
 	// they signed in, and worth answering now rather than at the moment
 	// their repeater dies.
-	if ok, err := s.Discord.CheckMembership(r.Context(), du.ID); err == nil {
+	if ok, err := s.Discord.CheckMembership(r.Context(), discordID); err == nil {
 		reason := ""
 		if !ok {
 			reason = "You are not in the HopReact Discord server, so the bot cannot DM you."

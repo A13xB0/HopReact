@@ -51,6 +51,7 @@ type Config struct {
 	HTTP      HTTPConfig      `yaml:"http"`
 	CoreScope CoreScopeConfig `yaml:"corescope"`
 	Discord   DiscordConfig   `yaml:"discord"`
+	OIDC      OIDCConfig      `yaml:"oidc"`
 	Poll      PollConfig      `yaml:"poll"`
 	Alerts    AlertsConfig    `yaml:"alerts"`
 	Status    StatusConfig    `yaml:"status"`
@@ -195,6 +196,26 @@ type DiscordConfig struct {
 	// and the alert breaker tripping. Empty means those go only to the log.
 	OperatorUserID string `yaml:"operator_user_id"`
 }
+
+// OIDCConfig signs people in through an OpenID Connect provider instead of
+// straight through Discord, for a network with one login across its sites.
+// The provider must return the person's Discord account id as the
+// discord_id claim (scope "discord"): HopReact still keys users by it, and
+// the bot from the discord: block still sends the DMs.
+type OIDCConfig struct {
+	// Issuer is the provider's https base URL; empty turns this off.
+	Issuer       string `yaml:"issuer"`
+	ClientID     string `yaml:"client_id"`
+	ClientSecret string `yaml:"client_secret"`
+	// Name is shown on the button: "Sign in with <name>".
+	Name string `yaml:"name"`
+	// RelinkURL is where someone whose DMs can't be delivered goes to
+	// link Discord again (and be added back to the server). Optional.
+	RelinkURL string `yaml:"relink_url"`
+}
+
+// OIDCConfigured reports whether sign-in goes through the OIDC provider.
+func (c Config) OIDCConfigured() bool { return strings.TrimSpace(c.OIDC.Issuer) != "" }
 
 type PollConfig struct {
 	Interval time.Duration `yaml:"interval"`
@@ -423,6 +444,18 @@ func (c Config) Validate() error {
 	}
 	if strings.HasSuffix(c.Site.BaseURL, "/") {
 		return fmt.Errorf("site.base_url must not end with a trailing slash, got %q", c.Site.BaseURL)
+	}
+	if c.OIDCConfigured() {
+		u, err := url.Parse(c.OIDC.Issuer)
+		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.HasSuffix(c.OIDC.Issuer, "/") {
+			return fmt.Errorf("oidc.issuer must be an https URL with no trailing slash, credentials, query or fragment")
+		}
+		if c.OIDC.ClientID == "" || c.OIDC.ClientSecret == "" {
+			return fmt.Errorf("oidc needs client_id and client_secret")
+		}
+		if c.OIDC.RelinkURL != "" && !strings.HasPrefix(c.OIDC.RelinkURL, "https://") {
+			return fmt.Errorf("oidc.relink_url must be an https URL")
+		}
 	}
 	if strings.TrimSpace(c.HTTP.Listen) == "" {
 		return fmt.Errorf("http.listen must not be empty")
